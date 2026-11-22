@@ -9,10 +9,12 @@ def get_device():
 
     :return device: torch.device object
     """
-    # TODO: add NPU
     # Works for both NVIDIA and AMD
     if torch.cuda.is_available():
         return torch.device("cuda")
+    # Ascend NPU
+    elif hasattr(torch, "npu") and torch.npu.is_available():
+        return torch.device("npu")
     # Intel XPU if available
     elif torch.xpu.is_available():
         return torch.device("xpu")
@@ -34,6 +36,8 @@ def get_arch(device: torch.device):
         capability = torch.cuda.get_device_capability(device)
         sm = f"sm{capability[0]}{capability[1]}"
         return f"cuda:{sm}"
+    elif device == torch.device("npu"):
+        return "npu:ascend910"
     elif device == torch.device("xpu"):
         return "N/A"
     elif device == torch.device("mps"):
@@ -220,8 +224,15 @@ def get_expert_fwd_scores_tail_autotune_configs():
         raise ValueError("Your device architecture is not supported for now.")
 
     configs = []
-    BLOCK_M_OPTIONS = [32, 64, 128, 256]
-    BLOCK_N_OPTIONS = [32, 64, 128, 256]
+    # NPU: grid is 2D (cdiv(max_pairs, TILE_M), num_tail_experts).
+    # TILE_N here is the reduction tile over hidden_size (not a grid dim),
+    # so keep it moderate to avoid UB overflow on Ascend AI Cores.
+    if arch.startswith("npu:"):
+        BLOCK_M_OPTIONS = [128, 256]
+        BLOCK_N_OPTIONS = [128, 256]
+    else:
+        BLOCK_M_OPTIONS = [32, 64, 128, 256]
+        BLOCK_N_OPTIONS = [32, 64, 128, 256]
     NUM_WARPS_OPTIONS = [2, 4]
     NUM_STAGES_OPTION = [1, 2]
 
@@ -293,8 +304,19 @@ def get_expert_fwd_states_tail_autotune_configs():
         raise ValueError("Your device architecture is not supported for now.")
 
     configs = []
-    BLOCK_M_OPTIONS = [32, 64, 128, 256]
-    BLOCK_N_OPTIONS = [32, 64, 128, 256]
+    # NPU has a total grid size limit of 65535 blocks (coreDim).
+    # The grid is (cdiv(max_pairs, TILE_M), cdiv(hidden_size, TILE_N), num_tail_experts).
+    # num_tail_experts can be up to ~25k, so we need TILE_N large enough that
+    # cdiv(hidden_size, TILE_N) * num_tail_experts <= 65535.
+    # With TILE_N=512 and hidden_size=1024, grid[1]=2, total=2*num_tail_experts (max ~51k).
+    # Keep TILE_M very small to avoid UB overflow (192KiB limit on Ascend AI Core).
+    # UB usage ≈ TILE_M * TILE_N * 2 (output) + TILE_M * 4 (scores) + TILE_N * 2 (weights).
+    if arch.startswith("npu:"):
+        BLOCK_M_OPTIONS = [16, 32]
+        BLOCK_N_OPTIONS = [512]
+    else:
+        BLOCK_M_OPTIONS = [32, 64, 128, 256]
+        BLOCK_N_OPTIONS = [32, 64, 128, 256]
     NUM_WARPS_OPTIONS = [2, 4]
     NUM_STAGES_OPTION = [1, 2]
 
@@ -366,8 +388,15 @@ def get_expert_bwd_states_tail_autotune_configs():
         raise ValueError("Your device architecture is not supported for now.")
 
     configs = []
-    BLOCK_M_OPTIONS = [32, 64, 128, 256]
-    BLOCK_N_OPTIONS = [32, 64, 128, 256]
+    # NPU: grid is 2D (cdiv(max_pairs, TILE_M), num_tail_experts).
+    # TILE_N is a reduction tile over hidden_size, not a grid dimension.
+    # Keep moderate sizes to avoid UB overflow.
+    if arch.startswith("npu:"):
+        BLOCK_M_OPTIONS = [128, 256]
+        BLOCK_N_OPTIONS = [128, 256]
+    else:
+        BLOCK_M_OPTIONS = [32, 64, 128, 256]
+        BLOCK_N_OPTIONS = [32, 64, 128, 256]
     NUM_WARPS_OPTIONS = [2, 4]
     NUM_STAGES_OPTION = [1, 2]
 
@@ -401,8 +430,17 @@ def get_expert_bwd_scores_tail_autotune_configs():
         raise ValueError("Your device architecture is not supported for now.")
 
     configs = []
-    BLOCK_M_OPTIONS = [32, 64, 128, 256]
-    BLOCK_N_OPTIONS = [32, 64, 128, 256]
+    # NPU: grid is (cdiv(max_pairs, TILE_M), cdiv(hidden_size, TILE_N), num_tail_experts).
+    # Need large TILE_N to keep grid[1] small enough that total <= 65535.
+    # NPU: grid is 3D (cdiv(max_pairs, TILE_M), cdiv(hidden_size, TILE_N), num_tail_experts).
+    # Need TILE_N=512 so grid[1]=cdiv(1024,512)=2, keeping total under 65535.
+    # Keep TILE_M small to avoid UB overflow (192KiB limit).
+    if arch.startswith("npu:"):
+        BLOCK_M_OPTIONS = [16, 32]
+        BLOCK_N_OPTIONS = [512]
+    else:
+        BLOCK_M_OPTIONS = [32, 64, 128, 256]
+        BLOCK_N_OPTIONS = [32, 64, 128, 256]
     NUM_WARPS_OPTIONS = [2, 4]
     NUM_STAGES_OPTION = [1, 2]
 

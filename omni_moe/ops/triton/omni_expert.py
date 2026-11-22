@@ -4,7 +4,6 @@ from triton import language as tl
 
 from . import utils, activations, omni_scheduler
 
-
 @triton.autotune(
     configs=utils.get_expert_fwd_scores_tail_autotune_configs(),
     key=utils.EXPERT_FWD_SCORES_TAIL_AUTOTUNE_KEYS,
@@ -1090,7 +1089,7 @@ def omni_expert_backward(
     max_tail_pairs_per_expert = int(
         torch.max(tail_offsets[1:] - tail_offsets[:-1]).item()
     )
-    num_groups = group_offsets.numel() - 1
+    num_groups = group_offsets.numel() - 1 if group_offsets is not None else 0
 
     # Allocate outputs
     dx_tail = torch.zeros_like(hidden_states)

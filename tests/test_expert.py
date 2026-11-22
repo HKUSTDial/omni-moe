@@ -5,6 +5,18 @@ import testing
 from omni_moe.ops.triton import triton_omni_expert_func
 
 
+@pytest.fixture(autouse=True)
+def cleanup_memory():
+    """Use a reproducible scatter baseline and clear memory between tests."""
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(deterministic)
+        testing.empty_cache()
+
+
 def pytorch_expert_forward(
     hidden_states: torch.Tensor,
     up_embed: torch.Tensor,
@@ -46,7 +58,9 @@ def pytorch_expert_backward(
     routing_weights: torch.Tensor,
     indices: torch.Tensor,
 ):
-    loss.backward()
+    for tensor in (hidden_states, up_embed, down_embed, routing_weights):
+        tensor.grad = None
+    loss.backward(retain_graph=True)
     return (
         hidden_states.grad,
         up_embed.grad,
@@ -63,7 +77,9 @@ def triton_expert_backward(
     routing_weights: torch.Tensor,
     indices: torch.Tensor,
 ):
-    loss.backward()
+    for tensor in (hidden_states, up_embed, down_embed, routing_weights):
+        tensor.grad = None
+    loss.backward(retain_graph=True)
     return (
         hidden_states.grad,
         up_embed.grad,
@@ -83,18 +99,23 @@ def make_forward_factory(
     gen = torch.Generator(device=device).manual_seed(0)
     hidden_states = torch.randn(
         num_tokens, hidden_size, device=device, dtype=dtype, generator=gen
-    ).normal_(0, 0.5)
+    ).normal_(0, 0.5, generator=gen)
     up_embed = torch.randn(
         num_experts, hidden_size, device=device, dtype=dtype, generator=gen
-    ).normal_(0, 0.1)
+    ).normal_(0, 0.1, generator=gen)
     down_embed = torch.randn(
         num_experts, hidden_size, device=device, dtype=dtype, generator=gen
-    ).normal_(0, 0.1)
+    ).normal_(0, 0.1, generator=gen)
     routing_weights = torch.randn(
         num_tokens, top_k, device=device, dtype=dtype, generator=gen
-    ).normal_(0, 0.1)
+    ).normal_(0, 0.1, generator=gen)
     indices = torch.randint(
-        0, num_experts, (num_tokens, top_k), device=device, dtype=torch.int32
+        0,
+        num_experts,
+        (num_tokens, top_k),
+        device=device,
+        dtype=torch.int32,
+        generator=gen,
     )
 
     def _factory(_impl: testing.Implementation):
@@ -122,18 +143,23 @@ def make_backward_factory(
     gen = torch.Generator(device=device).manual_seed(0)
     hidden_states = torch.randn(
         num_tokens, hidden_size, device=device, dtype=dtype, generator=gen
-    ).normal_(0, 0.5)
+    ).normal_(0, 0.5, generator=gen)
     up_embed = torch.randn(
         num_experts, hidden_size, device=device, dtype=dtype, generator=gen
-    ).normal_(0, 0.1)
+    ).normal_(0, 0.1, generator=gen)
     down_embed = torch.randn(
         num_experts, hidden_size, device=device, dtype=dtype, generator=gen
-    ).normal_(0, 0.1)
+    ).normal_(0, 0.1, generator=gen)
     routing_weights = torch.randn(
         num_tokens, top_k, device=device, dtype=dtype, generator=gen
-    ).normal_(0, 0.1)
+    ).normal_(0, 0.1, generator=gen)
     indices = torch.randint(
-        0, num_experts, (num_tokens, top_k), device=device, dtype=torch.int32
+        0,
+        num_experts,
+        (num_tokens, top_k),
+        device=device,
+        dtype=torch.int32,
+        generator=gen,
     )
 
     def _factory(impl: testing.Implementation):
@@ -186,12 +212,12 @@ def make_backward_factory(
         (1024, 1024, 65536, 32),
     ],
 )
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not testing.has_accelerator(), reason="requires accelerator (CUDA/NPU)")
 def test_expert_forward_throughput(
     dtype: torch.dtype, case: tuple[int, int, int, int]
 ) -> None:
     num_tokens, hidden_size, num_experts, top_k = case
-    device = torch.device("cuda")
+    device = testing.get_accelerator_device()
 
     print(
         f"[expert forward] num_tokens={num_tokens}, hidden_size={hidden_size}, num_experts={num_experts}, top_k={top_k}"
@@ -202,7 +228,7 @@ def test_expert_forward_throughput(
         triton_impl=triton_expert_forward,
     )
     flops = 4.0 * num_tokens * top_k * hidden_size
-    config = testing.BenchmarkConfig(warmup=5, repeat=10)
+    config = testing.BenchmarkConfig(warmup=25, repeat=100)
     results = testing.run_benchmarks(
         impls,
         make_forward_factory(
@@ -215,6 +241,7 @@ def test_expert_forward_throughput(
         ),
         flops=flops,
         config=config,
+        validate=True,
     )
 
     testing.show_benchmarks(results)
@@ -234,12 +261,12 @@ def test_expert_forward_throughput(
         (1024, 1024, 65536, 32),
     ],
 )
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not testing.has_accelerator(), reason="requires accelerator (CUDA/NPU)")
 def test_expert_backward_throughput(
     dtype: torch.dtype, case: tuple[int, int, int, int]
 ) -> None:
     num_tokens, hidden_size, num_experts, top_k = case
-    device = torch.device("cuda")
+    device = testing.get_accelerator_device()
 
     print(
         f"[expert backward] num_tokens={num_tokens}, hidden_size={hidden_size}, num_experts={num_experts}, top_k={top_k}"
@@ -250,7 +277,7 @@ def test_expert_backward_throughput(
         triton_impl=triton_expert_backward,
     )
     flops = 2 * 4.0 * num_tokens * top_k * hidden_size
-    config = testing.BenchmarkConfig(warmup=5, repeat=10)
+    config = testing.BenchmarkConfig(warmup=25, repeat=100)
     results = testing.run_benchmarks(
         impls,
         make_backward_factory(
@@ -263,6 +290,7 @@ def test_expert_backward_throughput(
         ),
         flops=flops,
         config=config,
+        validate=True,
     )
 
     testing.show_benchmarks(results)

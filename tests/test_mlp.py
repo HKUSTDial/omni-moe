@@ -5,6 +5,13 @@ import testing
 from omni_moe.ops.triton import triton_omni_mlp_func
 
 
+@pytest.fixture(autouse=True)
+def cleanup_memory():
+    """Clear accelerator memory between tests."""
+    yield
+    testing.empty_cache()
+
+
 def pytorch_mlp_forward(
     x: torch.Tensor,
     gate_weight: torch.Tensor,
@@ -37,7 +44,9 @@ def pytorch_mlp_backward(
     up_weight: torch.Tensor,
     down_weight: torch.Tensor,
 ):
-    loss.backward()
+    for tensor in (x, gate_weight, up_weight, down_weight):
+        tensor.grad = None
+    loss.backward(retain_graph=True)
     return (
         x.grad,
         gate_weight.grad,
@@ -53,7 +62,9 @@ def triton_mlp_backward(
     up_weight: torch.Tensor,
     down_weight: torch.Tensor,
 ):
-    loss.backward()
+    for tensor in (x, gate_weight, up_weight, down_weight):
+        tensor.grad = None
+    loss.backward(retain_graph=True)
     return (
         x.grad,
         gate_weight.grad,
@@ -149,10 +160,10 @@ def make_backward_factory(
         (1024, 1024, 65536),
     ],
 )
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not testing.has_accelerator(), reason="requires accelerator (CUDA/NPU)")
 def test_mlp_forward_throughput(dtype: torch.dtype, case: tuple[int, int, int]) -> None:
     num_tokens, hidden_size, intermediate_size = case
-    device = torch.device("cuda")
+    device = testing.get_accelerator_device()
 
     print(
         f"[mlp forward] num_tokens={num_tokens}, hidden_size={hidden_size}, intermediate_size={intermediate_size}"
@@ -163,12 +174,13 @@ def test_mlp_forward_throughput(dtype: torch.dtype, case: tuple[int, int, int]) 
         triton_impl=triton_mlp_forward,
     )
     flops = 6.0 * num_tokens * hidden_size * intermediate_size
-    config = testing.BenchmarkConfig(warmup=5, repeat=10)
+    config = testing.BenchmarkConfig(warmup=25, repeat=100)
     results = testing.run_benchmarks(
         impls,
         make_forward_factory(num_tokens, hidden_size, intermediate_size, device, dtype),
         flops=flops,
         config=config,
+        validate=True,
     )
 
     testing.show_benchmarks(results)
@@ -176,7 +188,7 @@ def test_mlp_forward_throughput(dtype: torch.dtype, case: tuple[int, int, int]) 
 
 @pytest.mark.parametrize(
     "dtype",
-    [torch.float32],
+    [torch.bfloat16],
 )
 @pytest.mark.parametrize(
     "case",
@@ -188,12 +200,12 @@ def test_mlp_forward_throughput(dtype: torch.dtype, case: tuple[int, int, int]) 
         (1024, 1024, 65536),
     ],
 )
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not testing.has_accelerator(), reason="requires accelerator (CUDA/NPU)")
 def test_mlp_backward_throughput(
     dtype: torch.dtype, case: tuple[int, int, int]
 ) -> None:
     num_tokens, hidden_size, intermediate_size = case
-    device = torch.device("cuda")
+    device = testing.get_accelerator_device()
 
     print(
         f"[mlp backward] num_tokens={num_tokens}, hidden_size={hidden_size}, intermediate_size={intermediate_size}"
@@ -204,7 +216,7 @@ def test_mlp_backward_throughput(
         triton_impl=triton_mlp_backward,
     )
     flops = 2 * 6.0 * num_tokens * hidden_size * intermediate_size
-    config = testing.BenchmarkConfig(warmup=5, repeat=10)
+    config = testing.BenchmarkConfig(warmup=25, repeat=100)
     results = testing.run_benchmarks(
         impls,
         make_backward_factory(
@@ -212,6 +224,7 @@ def test_mlp_backward_throughput(
         ),
         flops=flops,
         config=config,
+        validate=True,
     )
 
     testing.show_benchmarks(results)

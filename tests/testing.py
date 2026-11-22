@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import gc
+import os
 from dataclasses import dataclass
 from enum import Enum
 from statistics import mean
-from time import perf_counter
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import torch
+
+_BF16_MAX_RELATIVE_ERROR = 1e-4
 
 __all__ = [
     "Backend",
@@ -16,7 +19,75 @@ __all__ = [
     "get_impls",
     "run_benchmarks",
     "show_benchmarks",
+    "get_accelerator_device",
+    "has_accelerator",
 ]
+
+
+def has_accelerator() -> bool:
+    """Check if any accelerator (CUDA, NPU) is available."""
+    if torch.cuda.is_available():
+        return True
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        return True
+    return False
+
+
+def get_accelerator_device() -> torch.device:
+    """Get the default accelerator device (CUDA or NPU)."""
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        visible_devices = os.environ.get("ASCEND_VISIBLE_DEVICES")
+        device_index = int(visible_devices.split(",", 1)[0]) if visible_devices else 0
+        torch.npu.set_device(device_index)
+        return torch.device("npu", device_index)
+    raise RuntimeError("No accelerator available")
+
+
+def _device_synchronize() -> None:
+    """Synchronize the current accelerator device."""
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    elif hasattr(torch, "npu") and torch.npu.is_available():
+        torch.npu.synchronize()
+
+
+def _reset_peak_memory_stats() -> None:
+    """Reset peak memory stats for the current accelerator."""
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    elif hasattr(torch, "npu") and torch.npu.is_available():
+        torch.npu.reset_peak_memory_stats()
+
+
+def _max_memory_allocated() -> int:
+    """Get max memory allocated on the current accelerator."""
+    if torch.cuda.is_available():
+        return torch.cuda.max_memory_allocated()
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        return torch.npu.max_memory_allocated()
+    return 0
+
+
+def _max_memory_reserved() -> int:
+    """Get max memory reserved on the current accelerator."""
+    if torch.cuda.is_available():
+        return torch.cuda.max_memory_reserved()
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        return torch.npu.max_memory_reserved()
+    return 0
+
+
+def empty_cache() -> None:
+    """Release unreachable tensors and cached accelerator memory."""
+    _device_synchronize()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif hasattr(torch, "npu") and torch.npu.is_available():
+        torch.npu.empty_cache()
+    _device_synchronize()
 
 
 class Backend(str, Enum):
@@ -29,8 +100,7 @@ class Backend(str, Enum):
 
 
 def _torch_synchronize_if_available() -> None:
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    _device_synchronize()
 
 
 _SYNCHRONIZERS = {
@@ -75,6 +145,88 @@ def _assert_allclose(out: Any, ref: Any, *, rtol: float, atol: float) -> None:
         raise AssertionError("Non-tensor outputs differ from baseline")
 
 
+def _assert_max_relative_error(
+    out: Any,
+    ref: Any,
+    *,
+    threshold: float,
+) -> None:
+    """Assert that every tensor element has relative error within ``threshold``.
+
+    Relative error is defined as ``abs(out - ref) / abs(ref)``. If a reference
+    element is zero, only an exactly zero output has zero relative error; any
+    non-zero output has infinite relative error.
+    """
+    if torch.is_tensor(ref):
+        if not torch.is_tensor(out):
+            raise AssertionError("Output structure mismatch vs baseline")
+        if out.shape != ref.shape:
+            raise AssertionError(
+                f"Output shape mismatch: output={tuple(out.shape)}, "
+                f"baseline={tuple(ref.shape)}"
+            )
+        if out.numel() == 0:
+            return
+
+        if not ref.dtype.is_floating_point and not ref.dtype.is_complex:
+            mismatch = out != ref
+            if torch.any(mismatch):
+                flat_index = int(mismatch.reshape(-1).nonzero()[0].item())
+                raise AssertionError(
+                    f"Integer output mismatch at flat index {flat_index}; "
+                    f"output={out.reshape(-1)[flat_index].item()}, "
+                    f"baseline={ref.reshape(-1)[flat_index].item()}, "
+                    f"mismatched_elements={mismatch.sum().item()}"
+                )
+            return
+
+        # float32 represents every bfloat16 value exactly and is supported on
+        # both CUDA and Ascend, unlike float64 on current Ascend devices.
+        out_fp32 = out.detach().to(torch.float32)
+        ref_fp32 = ref.detach().to(torch.float32)
+        finite = torch.isfinite(out_fp32) & torch.isfinite(ref_fp32)
+        matching_non_finite = (~finite) & (out_fp32 == ref_fp32)
+        if not torch.all(finite | matching_non_finite):
+            raise AssertionError("Output contains mismatched NaN or infinity values")
+
+        abs_diff = torch.abs(out_fp32 - ref_fp32)
+        ref_abs = torch.abs(ref_fp32)
+        rel_error = torch.where(
+            ref_abs > 0,
+            abs_diff / ref_abs,
+            torch.where(
+                abs_diff == 0,
+                torch.zeros_like(abs_diff),
+                torch.full_like(abs_diff, float("inf")),
+            ),
+        )
+        max_rel_error, flat_index = torch.max(rel_error.reshape(-1), dim=0)
+        if max_rel_error.item() > threshold:
+            index = int(flat_index.item())
+            raise AssertionError(
+                f"Maximum relative error {max_rel_error.item():.8g} exceeds "
+                f"{threshold:.1e} at flat index {index}; "
+                f"output={out_fp32.reshape(-1)[index].item():.8g}, "
+                f"baseline={ref_fp32.reshape(-1)[index].item():.8g}, "
+                f"max_abs_error={abs_diff.max().item():.8g}"
+            )
+        return
+
+    if isinstance(ref, (list, tuple)):
+        if not isinstance(out, (list, tuple)) or len(out) != len(ref):
+            raise AssertionError("Output structure mismatch vs baseline")
+        for out_item, ref_item in zip(out, ref):
+            _assert_max_relative_error(
+                out_item,
+                ref_item,
+                threshold=threshold,
+            )
+        return
+
+    if out != ref:
+        raise AssertionError("Non-tensor outputs differ from baseline")
+
+
 @dataclass
 class Implementation:
     """Wrapper describing a concrete kernel implementation."""
@@ -101,7 +253,13 @@ class Implementation:
 
 @dataclass
 class BenchmarkConfig:
-    """Configuration for benchmark runs."""
+    """Benchmark configuration for Triton backend benchmark helpers.
+
+    CUDA uses ``triton.testing.do_bench`` and Ascend uses
+    ``triton.backends.ascend.testing.do_bench_npu``:
+    - warmup: number of warmup iterations
+    - repeat: number of timed iterations
+    """
 
     warmup: int = 5
     repeat: int = 20
@@ -111,6 +269,32 @@ class BenchmarkConfig:
             raise ValueError("warmup must be non-negative")
         if self.repeat <= 0:
             raise ValueError("repeat must be greater than zero")
+
+
+def _do_bench(fn: Callable[[], Any], config: BenchmarkConfig) -> List[float]:
+    """Benchmark ``fn`` using the Triton helper for the active accelerator."""
+    if torch.cuda.is_available():
+        from triton.testing import do_bench
+
+        elapsed_ms = do_bench(
+            fn,
+            warmup=config.warmup,
+            rep=config.repeat,
+            return_mode="mean",
+        )
+        return [float(elapsed_ms)]
+
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        from triton.backends.ascend.testing import do_bench_npu
+
+        elapsed_ms = do_bench_npu(
+            fn,
+            warmup=config.warmup,
+            active=config.repeat,
+        )
+        return [float(elapsed_ms)]
+
+    raise RuntimeError("No accelerator available")
 
 
 @dataclass
@@ -173,42 +357,23 @@ def _run_benchmark(
     if config is None:
         config = BenchmarkConfig()
 
-    # Warmup (not timed)
-    for _ in range(config.warmup):
-        args, kwargs = factory(impl)
-        impl.synchronize()
-        _ = impl(*args, **kwargs)
-        impl.synchronize()
+    args, kwargs = factory(impl)
 
-    # Timed repeats
-    timings_ms: List[float] = []
-    # Memory tracking
-    peak_allocs: List[int] = []
-    peak_resvs: List[int] = []
-    output: Any = None
-    for _ in range(config.repeat):
-        args, kwargs = factory(impl)
-        impl.synchronize()
+    # Capture one result for dtype/reporting separately from the repeated timer.
+    output = impl(*args, **kwargs)
+    impl.synchronize()
 
-        torch.cuda.reset_peak_memory_stats()
-        torch.cuda.synchronize()
-
-        start = perf_counter()
-        output = impl(*args, **kwargs)
-        impl.synchronize()
-        end = perf_counter()
-        timings_ms.append((end - start) * 1e3)
-
-        peak_allocs.append(torch.cuda.max_memory_allocated())
-        peak_resvs.append(torch.cuda.max_memory_reserved())
+    _reset_peak_memory_stats()
+    timings_ms = _do_bench(lambda: impl(*args, **kwargs), config)
+    impl.synchronize()
 
     return BenchmarkResult(
         impl=impl,
         timings_ms=timings_ms,
         flops=flops,
         output=output,
-        peak_mem_allocated_bytes=max(peak_allocs),
-        peak_mem_reserved_bytes=max(peak_resvs),
+        peak_mem_allocated_bytes=_max_memory_allocated(),
+        peak_mem_reserved_bytes=_max_memory_reserved(),
     )
 
 
@@ -274,28 +439,38 @@ def run_benchmarks(
         rtol = 1e-2
         atol = 1e-2
     elif dtype == torch.bfloat16:
-        rtol = 1e-3
-        atol = 1e-3
+        rtol = 0.0
+        atol = 0.0
     else:
         rtol = 1e-5
         atol = 1e-8
 
     results: List[BenchmarkResult] = []
-    for impl in impl_list:
+    for impl_index, impl in enumerate(impl_list):
         args, kwargs = factory(impl)
         impl.synchronize()
         out = impl(*args, **kwargs)
         impl.synchronize()
 
-        if validate:
+        # baseline_output is already the authoritative sample.  Re-running a
+        # scatter-based PyTorch backward can differ from itself because of
+        # atomic accumulation order, so only candidate implementations are
+        # compared against that fixed baseline.
+        if validate and impl_index > 0:
             try:
-                _assert_allclose(out, baseline_output, rtol=rtol, atol=atol)
-            except Exception as e:
-                print(
-                    "\n[validate] output mismatch"
-                    f"impl={impl.name} backend={impl.backend} rtol={rtol} atol={atol}\n{e}\n"
-                )
-        else:
+                if dtype == torch.bfloat16:
+                    _assert_max_relative_error(
+                        out,
+                        baseline_output,
+                        threshold=_BF16_MAX_RELATIVE_ERROR,
+                    )
+                else:
+                    _assert_allclose(out, baseline_output, rtol=rtol, atol=atol)
+            except AssertionError as error:
+                raise AssertionError(
+                    f"Validation failed for impl={impl.name} backend={impl.backend}"
+                ) from error
+        elif not validate:
             print(
                 f"[validate] skipping output validation"
                 f"impl={impl.name} backend={impl.backend}\n"
