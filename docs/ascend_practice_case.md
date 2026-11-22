@@ -115,7 +115,7 @@ harbor.baai.ac.cn/flagtree/flagtree-ascend3.5-910c-py311-cann9.0.0-ubuntu22.04-a
 docker pull \
   harbor.baai.ac.cn/flagtree/flagtree-ascend3.5-910c-py311-cann9.0.0-ubuntu22.04-aarch64:202608-torch2.10.0-vllm0.20.2
 
-git clone https://github.com/flash-algo/omni-moe.git
+git clone https://github.com/HKUSTDial/omni-moe.git
 cd omni-moe
 pip install -e .
 pip install pytest
